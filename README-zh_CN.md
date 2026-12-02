@@ -1,4 +1,6 @@
-# SMP3 Multipath Kit v2.7.0
+# SMP3 Multipath Kit v2.7.1
+
+v2.7.1 新增默认关闭的认证到达反馈快照及 ACK/drain 记账改进。到达反馈仅用于诊断，不改变调度权重，尚未证明 WAN 提速。连接旧端时应关闭该选项。[配置与兼容边界](docs/EXPERIMENTAL_ARRIVAL_HOSTS.md)。
 
 [English](README.md) | 简体中文
 

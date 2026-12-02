@@ -188,6 +188,7 @@ type streamStartupTelemetryState struct {
 // StreamTelemetry is optional instrumentation owned by the host telemetry
 // plane. A nil pointer is the disabled, allocation-free path.
 type StreamTelemetry struct {
+	txSequence                         atomic.Pointer[streamTXSequenceTrace]
 	dataTxAttemptFrames                [2]atomic.Uint64
 	dataTxRetransmitFrames             [2]atomic.Uint64
 	carrierWriteAttemptFrames          [2]atomic.Uint64

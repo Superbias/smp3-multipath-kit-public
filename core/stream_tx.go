@@ -857,6 +857,17 @@ func (l *StreamTXLedger) OrdinaryAdmissionBytesByLeg() (outstanding, pending []u
 	return append([]uint64(nil), l.ordinaryBytes...), append([]uint64(nil), l.pendingBytes...)
 }
 
+// ordinaryAdmissionBytesForLeg avoids copying both N-leg accounting arrays
+// when admission only needs one owner's outstanding bytes.
+func (l *StreamTXLedger) ordinaryAdmissionBytesForLeg(id uint8) (uint64, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if int(id) >= len(l.ordinaryBytes) {
+		return 0, false
+	}
+	return l.ordinaryBytes[id], true
+}
+
 func (l *StreamTXLedger) markOrdinaryAdmitted(record *StreamTXRecord, id uint8) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

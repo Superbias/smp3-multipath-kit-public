@@ -1,4 +1,6 @@
-# SMP3 Multipath Kit v2.7.0
+# SMP3 Multipath Kit v2.7.1
+
+v2.7.1 adds opt-in authenticated arrival-feedback snapshots and ACK/drain accounting improvements. Arrival feedback is diagnostic only: it does not change scheduling weights and no WAN speedup is claimed. Keep the feature OFF for old peers. [Configuration and compatibility](docs/EXPERIMENTAL_ARRIVAL_HOSTS.md).
 
 [简体中文](README-zh_CN.md) | English
 

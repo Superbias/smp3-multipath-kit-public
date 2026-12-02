@@ -35,7 +35,7 @@ const StreamCapabilityPathRTT uint32 = 1 << 0
 // on Version7 stream HELLOs.
 const StreamCapabilityCoordinatedDrain uint32 = 1 << 1
 
-const knownStreamCapabilities = StreamCapabilityPathRTT | StreamCapabilityCoordinatedDrain
+const knownStreamCapabilities = StreamCapabilityPathRTT | StreamCapabilityCoordinatedDrain | StreamCapabilityArrivalFeedback
 
 // Hello is the protocol-owned HELLO value. Datagram policy and carrier
 // selection remain adapter concerns and are intentionally absent here.

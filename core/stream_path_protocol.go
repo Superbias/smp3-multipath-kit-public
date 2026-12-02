@@ -344,6 +344,9 @@ func validSelectedStreamCapabilities(hello Hello, selected uint32) bool {
 	if hello.Version == Version6 {
 		return selected&^StreamCapabilityPathRTT == 0
 	}
+	if selected&StreamCapabilityArrivalFeedback != 0 && selected&(StreamCapabilityPathRTT|StreamCapabilityCoordinatedDrain) != StreamCapabilityPathRTT|StreamCapabilityCoordinatedDrain {
+		return false
+	}
 	return hello.Version == Version7 && hello.Mode == ModeStream
 }
 

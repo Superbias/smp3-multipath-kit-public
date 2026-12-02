@@ -160,14 +160,14 @@ func (c *StreamEngine) assignBenchmark(r *StreamTXRecord, a *benchmarkAssignment
 	// Read feedback before taking weightedMu. Key it by the concrete leg pointer
 	// so a concurrent replacement cannot transfer an old generation's RTT to a
 	// new Carrier with the same leg ID.
-	feedbackLegs := make([]*streamLeg, c.maxActiveLegs)
-	pathPenalty := make([]float64, c.maxActiveLegs)
-	for index := 0; index < len(feedbackLegs); index++ {
-		id := uint8(index)
-		leg := c.getLeg(id)
-		feedbackLegs[id] = leg
-		if leg != nil {
-			pathPenalty[id] = c.pathRTTScorePenalty(leg)
+	var feedbackLegs [MaxStreamLegIDCount]*streamLeg
+	var pathPenalty [MaxStreamLegIDCount]float64
+	pathFeedbackValid := false
+	if c.cfg.ExperimentalPathAware && c.pathRTTCache != nil {
+		legs := c.availableLegs()
+		pathFeedbackValid = c.pathRTTScorePenalties(legs, pathPenalty[:])
+		for _, leg := range legs {
+			feedbackLegs[leg.id] = leg
 		}
 	}
 	c.weightedMu.Lock()
@@ -255,7 +255,7 @@ func (c *StreamEngine) assignBenchmark(r *StreamTXRecord, a *benchmarkAssignment
 			continue
 		}
 		next := float64(c.assignedService[leg.id]+uint64(len(r.Payload())))/weight - c.assignedEpochOrigin[leg.id]
-		if int(leg.id) < len(feedbackLegs) && feedbackLegs[leg.id] == leg {
+		if pathFeedbackValid && feedbackLegs[leg.id] == leg {
 			next += pathPenalty[leg.id]
 		}
 		if best == nil || next < score || (next == score && leg.id < best.id) {
@@ -311,6 +311,7 @@ func (c *StreamEngine) assignBenchmark(r *StreamTXRecord, a *benchmarkAssignment
 		c.ordinaryAssignedBytes[best.id].Add(n)
 	}
 	a.owner = best
+	c.telemetry.recordDataTXSequence(StreamDataTXSequenceEvent{Sequence: r.Sequence(), LegID: best.id, Generation: best.generation, Stage: "assigned", PayloadBytes: len(r.Payload())}, time.Time{})
 	c.assignedService[best.id] += n
 	c.assignedRecords[best.id]++
 	if trace := c.cfg.assignmentTrace; trace != nil && trace.armed && len(trace.samples) < 1024 {

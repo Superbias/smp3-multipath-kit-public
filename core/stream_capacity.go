@@ -27,6 +27,8 @@ type streamCapacityLeg struct {
 	valid                   bool
 	samples                 uint64
 	sampleReason            string
+	upwardWindows           uint8
+	upwardBPS               float64
 }
 
 type streamCapacityEstimator struct {
@@ -77,6 +79,7 @@ func (e *streamCapacityEstimator) reset(id uint8, now time.Time) {
 	leg.windowStart = now
 	leg.windowBytes, leg.windowAdmittedBytes, leg.windowSaturatedBytes = 0, 0, 0
 	leg.demand = false
+	leg.upwardWindows, leg.upwardBPS = 0, 0
 	leg.sampleReason = "reconnect_preserved"
 	e.mu.Unlock()
 }
@@ -100,6 +103,7 @@ func (e *streamCapacityEstimator) Recover(id uint8, seedMbps float64, now time.T
 	leg.sampleReason = "unique_probe_seed"
 	leg.windowBytes, leg.windowAdmittedBytes, leg.windowSaturatedBytes = 0, 0, 0
 	leg.demand = false
+	leg.upwardWindows, leg.upwardBPS = 0, 0
 	e.mu.Unlock()
 }
 
@@ -110,6 +114,7 @@ func (e *streamCapacityEstimator) admit(id uint8, bytes uint64, saturated bool, 
 	e.mu.Lock()
 	leg := &e.legs[id]
 	if leg.windowStart.IsZero() || (!leg.demand && leg.windowBytes == 0 && leg.windowAdmittedBytes == 0 && now.Sub(leg.windowStart) > 4*e.window) {
+		leg.upwardWindows, leg.upwardBPS = 0, 0
 		leg.windowStart = now
 	}
 	leg.windowAdmittedBytes += bytes
@@ -148,6 +153,28 @@ func (e *streamCapacityEstimator) ack(id uint8, bytes uint64, now time.Time) {
 	}
 	saturatedEnough := (leg.windowSaturatedBytes >= e.minBytes || (bounded && leg.windowSaturatedBytes > 0)) &&
 		(leg.windowAdmittedBytes == 0 || leg.windowSaturatedBytes*5 >= leg.windowAdmittedBytes*4)
+	// A full physical queue is required to infer LOWER capacity. It is not
+	// required to prove that useful service already exceeds a low prior: the
+	// ordinary byte budget can prevent that queue from ever becoming full.
+	// Confirm two consecutive windows, use their smaller rate, and require at
+	// least as many newly admitted bytes as ACKed bytes to reject backlog drain.
+	raw := float64(leg.windowBytes) / now.Sub(leg.windowStart).Seconds()
+	ceiling := math.Max(leg.baseline, leg.estimate)
+	upward := !saturatedEnough && leg.windowBytes >= e.minBytes &&
+		leg.windowAdmittedBytes >= leg.windowBytes && raw > ceiling*1.05 &&
+		!math.IsNaN(raw) && !math.IsInf(raw, 0)
+	if upward {
+		if leg.upwardWindows == 0 {
+			leg.upwardBPS = raw
+		} else {
+			leg.upwardBPS = math.Min(leg.upwardBPS, raw)
+		}
+		if leg.upwardWindows < 2 {
+			leg.upwardWindows++
+		}
+	} else {
+		leg.upwardWindows, leg.upwardBPS = 0, 0
+	}
 	if leg.demand && saturatedEnough && (leg.windowBytes >= e.minBytes || (bounded && leg.windowBytes > 0)) {
 		raw := float64(leg.windowBytes) / now.Sub(leg.windowStart).Seconds()
 		if raw > 0 && math.IsInf(raw, 0) == false && math.IsNaN(raw) == false {
@@ -169,6 +196,14 @@ func (e *streamCapacityEstimator) ack(id uint8, bytes uint64, now time.Time) {
 				leg.confidence = 1
 			}
 		}
+	} else if upward && leg.upwardWindows >= 2 {
+		leg.raw = leg.upwardBPS
+		leg.estimate = math.Max(leg.estimate, leg.upwardBPS)
+		leg.confidence += (1 - leg.confidence) * 0.45
+		leg.lastValid, leg.valid = now, true
+		leg.samples++
+		leg.sampleReason = "confirmed_ack_lower_bound"
+		leg.upwardWindows, leg.upwardBPS = 0, 0
 	} else if leg.valid && !saturatedEnough && leg.windowBytes >= e.minBytes {
 		leg.sampleReason = "under_demand_probe"
 		// Under-demand alone is not evidence for a higher capacity. Reopen a
@@ -187,7 +222,7 @@ func (e *streamCapacityEstimator) ack(id uint8, bytes uint64, now time.Time) {
 			if leg.baseline > leg.estimate && raw >= leg.baseline*0.70 {
 				// Probe at most 15% of the remaining prior gap per window.
 				leg.estimate += (leg.baseline - leg.estimate) * 0.15
-			} else if raw > leg.estimate*1.05 {
+			} else if raw > leg.estimate*1.05 && leg.estimate < leg.baseline {
 				if raw > leg.baseline {
 					raw = leg.baseline
 				}

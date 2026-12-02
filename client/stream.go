@@ -469,7 +469,7 @@ func (s *streamSession) negotiateCarrierWithCompatibilityFallback(conn net.Conn,
 	if err == nil {
 		return conn, auth, nil
 	}
-	if s.v7WasAccepted(id) {
+	if runtime.cfg.SMP3.Stream.ExperimentalArrivalFeedback || s.v7WasAccepted(id) {
 		return conn, nil, err
 	}
 	var capabilityUnavailable streamV7CapabilityUnavailableError
@@ -528,7 +528,14 @@ func (s *streamSession) negotiateCarrierV7WithRuntime(conn net.Conn, id uint8, p
 		}
 		defer conn.SetDeadline(time.Time{})
 	}
-	hello, err := writeStreamHelloV7Version(conn, s.id, id, s.destination, runtime.cfg.SMP3.Password, pathAware)
+	capabilities := smp3core.StreamCapabilityCoordinatedDrain
+	if pathAware || runtime.cfg.SMP3.Stream.ExperimentalArrivalFeedback {
+		capabilities |= smp3core.StreamCapabilityPathRTT
+	}
+	if runtime.cfg.SMP3.Stream.ExperimentalArrivalFeedback {
+		capabilities |= smp3core.StreamCapabilityArrivalFeedback
+	}
+	hello, err := writeStreamHelloWithCapabilities(conn, s.id, id, s.destination, runtime.cfg.SMP3.Password, smp3core.Version7, capabilities, true)
 	if err != nil {
 		return nil, false, streamV7TransportError{err: err}
 	}

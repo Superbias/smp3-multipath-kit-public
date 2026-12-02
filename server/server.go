@@ -313,9 +313,12 @@ func (s *Server) handleCarrier(ctx context.Context, rawConn net.Conn, sidecar bo
 		selected := uint32(0)
 		if hello.Version == smp3core.Version7 {
 			selected = smp3core.StreamCapabilityCoordinatedDrain
-			if hello.Mode == smp3core.ModeStream && s.cfg.Stream.ExperimentalPathAware &&
+			if hello.Mode == smp3core.ModeStream && (s.cfg.Stream.ExperimentalPathAware || s.cfg.Stream.ExperimentalArrivalFeedback) &&
 				hello.Capabilities&smp3core.StreamCapabilityPathRTT != 0 {
 				selected |= smp3core.StreamCapabilityPathRTT
+			}
+			if s.cfg.Stream.ExperimentalArrivalFeedback && selected&smp3core.StreamCapabilityPathRTT != 0 && hello.Capabilities&smp3core.StreamCapabilityArrivalFeedback != 0 {
+				selected |= smp3core.StreamCapabilityArrivalFeedback
 			}
 		} else if hello.Mode == smp3core.ModeStream && s.cfg.Stream.ExperimentalPathAware {
 			selected = smp3core.StreamCapabilityPathRTT
@@ -529,24 +532,34 @@ func (s *Server) newSession(hello smp3core.Hello, destination string) *serverSes
 		return session
 	}
 	cfg := smp3core.StreamConfig{
-		SchedulerMode:         streamSchedulerMode(s.cfg.Stream.SchedulerMode),
-		CapacityMode:          streamCapacityMode(s.cfg.Stream.CapacityMode),
-		ActivationMode:        streamActivationMode(s.cfg.Stream.ActivationMode),
-		HOLMode:               streamHOLMode(s.cfg.Stream.HOLMode),
-		ExperimentalPathAware: s.cfg.Stream.ExperimentalPathAware,
-		PathRole:              smp3core.StreamPathRoleServer,
-		ChunkSize:             s.cfg.Stream.ChunkSize,
-		QueueFrames:           s.cfg.Stream.QueueFrames,
-		ThresholdBytesPS:      uint64(s.cfg.Stream.ActivationThresholdMbps) * 125000,
-		ActivationWindow:      s.cfg.Stream.ActivationWindow.Time(),
-		BandwidthMbps:         append([]uint32(nil), s.cfg.Stream.BandwidthMbps...),
-		MaxActiveLegs:         s.cfg.Stream.MaxActiveLegs,
-		MaxReorderFrames:      s.cfg.Stream.MaxReorderFrames,
-		MaxInflightFrames:     s.cfg.Stream.MaxInflightFrames,
-		AckInterval:           s.cfg.Stream.AckInterval.Time(),
-		RetransmitTimeout:     s.cfg.Stream.RetransmitTimeout.Time(),
-		RecoveryTimeout:       s.cfg.RecoveryTimeout.Time(),
-		NotifyPeerOnActivate:  true,
+		SchedulerMode:               streamSchedulerMode(s.cfg.Stream.SchedulerMode),
+		CapacityMode:                streamCapacityMode(s.cfg.Stream.CapacityMode),
+		ActivationMode:              streamActivationMode(s.cfg.Stream.ActivationMode),
+		HOLMode:                     streamHOLMode(s.cfg.Stream.HOLMode),
+		ExperimentalPathAware:       s.cfg.Stream.ExperimentalPathAware,
+		ExperimentalArrivalFeedback: s.cfg.Stream.ExperimentalArrivalFeedback,
+		BoundedRescue: func() *smp3core.StreamBoundedRescueConfig {
+			if s.cfg.Stream.BoundedRescueMode != "bounded" {
+				return nil
+			}
+			return &smp3core.StreamBoundedRescueConfig{
+				Enabled: true, BudgetBasisPoints: s.cfg.Stream.BoundedRescueBudgetBasisPoints,
+				BurstBytes: s.cfg.Stream.BoundedRescueBurstBytes,
+			}
+		}(),
+		PathRole:             smp3core.StreamPathRoleServer,
+		ChunkSize:            s.cfg.Stream.ChunkSize,
+		QueueFrames:          s.cfg.Stream.QueueFrames,
+		ThresholdBytesPS:     uint64(s.cfg.Stream.ActivationThresholdMbps) * 125000,
+		ActivationWindow:     s.cfg.Stream.ActivationWindow.Time(),
+		BandwidthMbps:        append([]uint32(nil), s.cfg.Stream.BandwidthMbps...),
+		MaxActiveLegs:        s.cfg.Stream.MaxActiveLegs,
+		MaxReorderFrames:     s.cfg.Stream.MaxReorderFrames,
+		MaxInflightFrames:    s.cfg.Stream.MaxInflightFrames,
+		AckInterval:          s.cfg.Stream.AckInterval.Time(),
+		RetransmitTimeout:    s.cfg.Stream.RetransmitTimeout.Time(),
+		RecoveryTimeout:      s.cfg.RecoveryTimeout.Time(),
+		NotifyPeerOnActivate: true,
 		DrainEventObserver: func(event smp3core.StreamDrainEvent) {
 			if s.cfg.drainEventObserver != nil {
 				s.cfg.drainEventObserver(event)

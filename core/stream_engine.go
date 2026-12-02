@@ -171,8 +171,14 @@ type StreamConfig struct {
 	// It runs synchronously on the Core goroutine and must not block.
 	DrainEventObserver    func(StreamDrainEvent)
 	ExperimentalPathAware bool
-	// ExperimentalBoundedRescue is an opt-in Phase 22 experiment. No production
-	// host config maps to it, and nil preserves the frozen Policy B behavior.
+	// ExperimentalArrivalFeedback negotiates diagnostic counters only. It
+	// never enables the path-aware DATA scheduler; hosts must explicitly opt in.
+	ExperimentalArrivalFeedback bool
+	// BoundedRescue enables the session-wide, byte-bounded HOL Rescue policy.
+	// Host configuration defaults this on; nil preserves the legacy policy.
+	BoundedRescue *StreamBoundedRescueConfig
+	// ExperimentalBoundedRescue is retained for source compatibility with the
+	// Phase 22-41 experiment APIs. New callers should use BoundedRescue.
 	ExperimentalBoundedRescue *StreamBoundedRescueConfig
 	rescueEventHook           func(StreamRescueEvent) // experiment/test observer; nil in ordinary operation
 	boundedRescueClock        func() time.Time        // deterministic tests only
@@ -201,6 +207,16 @@ func normalizeMaxActiveStreamLegs(configured int) (int, string) {
 		return DefaultMaxActiveStreamLegs, fmt.Sprintf("max_active_legs must be between 1 and %d", MaxStreamLegIDCount)
 	}
 	return configured, ""
+}
+
+func (cfg StreamConfig) boundedRescueConfiguration() (*StreamBoundedRescueConfig, string) {
+	if cfg.BoundedRescue != nil && cfg.ExperimentalBoundedRescue != nil {
+		return nil, "bounded_rescue and deprecated experimental_bounded_rescue cannot both be set"
+	}
+	if cfg.BoundedRescue != nil {
+		return cfg.BoundedRescue, ""
+	}
+	return cfg.ExperimentalBoundedRescue, ""
 }
 
 type streamCloseTraceStage uint8
@@ -557,6 +573,7 @@ type streamLeg struct {
 	pathBinding    StreamPathBinding
 	pathIdentity   StreamPathIdentity
 	pathRTTEnabled bool
+	arrival        *streamArrivalTracker
 	drainAuth      StreamPathAuth
 	drainBinding   [16]byte
 	drainEnabled   bool
@@ -624,6 +641,8 @@ type StreamEngine struct {
 	cfg                       StreamConfig
 	boundedRescue             *streamBoundedRescueBudget
 	boundedRescueConfigError  string
+	arrivalToken              atomic.Uint64
+	arrivalViews              []atomic.Pointer[streamLeg]
 	pathRTTCache              *streamRTTProbeCache
 	pathSessionID             SessionID
 	pathSessionSet            bool
@@ -760,11 +779,12 @@ type StreamEngine struct {
 func NewStreamEngine(cfg StreamConfig) (*StreamEngine, net.Conn) {
 	maxActiveLegs, configError := normalizeMaxActiveStreamLegs(cfg.MaxActiveLegs)
 	cfg.MaxActiveLegs = maxActiveLegs
+	boundedRescueConfig, boundedRescueConfigError := cfg.boundedRescueConfiguration()
+	if boundedRescueConfigError != "" {
+		configError = boundedRescueConfigError
+	}
 	if int(cfg.StartupPreferredLeg) >= maxActiveLegs {
 		configError = fmt.Sprintf("startup_preferred_leg must be less than max_active_legs (%d)", maxActiveLegs)
-	}
-	if cfg.ExperimentalBoundedRescue != nil && cfg.ExperimentalBoundedRescue.Enabled && maxActiveLegs > 2 {
-		configError = "bounded rescue currently supports at most two active legs"
 	}
 	if cfg.SchedulerMode == StreamSchedulerAggregation {
 		// Production aggregation is an explicit mode. Keep the older benchmark
@@ -806,6 +826,7 @@ func NewStreamEngine(cfg StreamConfig) (*StreamEngine, net.Conn) {
 	c := &StreamEngine{
 		cfg:                   cfg,
 		maxActiveLegs:         maxActiveLegs,
+		arrivalViews:          make([]atomic.Pointer[streamLeg], maxActiveLegs),
 		configError:           configError,
 		ordinaryAssignedBytes: make([]atomic.Uint64, maxActiveLegs),
 		txWrittenBytes:        make([]atomic.Uint64, maxActiveLegs),
@@ -852,8 +873,8 @@ func NewStreamEngine(cfg StreamConfig) (*StreamEngine, net.Conn) {
 		frontierRescueCh:       make(chan struct{}, 1),
 		ackWakeCh:              make(chan struct{}, 1),
 	}
-	if cfg.ExperimentalBoundedRescue != nil && cfg.ExperimentalBoundedRescue.Enabled {
-		manager, err := newStreamBoundedRescueBudget(*cfg.ExperimentalBoundedRescue, uint64(cfg.ChunkSize), cfg.boundedRescueClock, cfg.rescueEventHook)
+	if boundedRescueConfig != nil && boundedRescueConfig.Enabled {
+		manager, err := newStreamBoundedRescueBudget(*boundedRescueConfig, uint64(cfg.ChunkSize), maxActiveLegs, cfg.boundedRescueClock, cfg.rescueEventHook)
 		if err != nil {
 			c.boundedRescueConfigError = err.Error()
 		} else {
@@ -870,7 +891,7 @@ func NewStreamEngine(cfg StreamConfig) (*StreamEngine, net.Conn) {
 			return cfg.recoveryTraceHook(event)
 		}
 	}
-	if cfg.ExperimentalPathAware && (cfg.PathRole == StreamPathRoleClient || cfg.PathRole == StreamPathRoleServer) {
+	if (cfg.ExperimentalPathAware || cfg.ExperimentalArrivalFeedback) && (cfg.PathRole == StreamPathRoleClient || cfg.PathRole == StreamPathRoleServer) {
 		c.pathRTTCache = newStreamRTTProbeCacheForLegs(maxActiveLegs)
 	}
 	if cfg.SchedulerMode == StreamSchedulerAggregation && (cfg.CapacityMode == StreamCapacityDynamic || cfg.CapacityProvider != nil) {
@@ -965,7 +986,7 @@ func (c *StreamEngine) AttachLegWithPathAuth(id LegID, conn StreamLeg, onClose f
 // or Version7 READY exchange. RTT and coordinated drain are independent
 // negotiated capabilities; each is enabled only when selected by the peer.
 func (c *StreamEngine) AttachLegWithProtocolAuth(id LegID, conn StreamLeg, onClose func(error), auth StreamPathAuth) error {
-	if auth.PathRTTEnabled() && (!c.cfg.ExperimentalPathAware || c.pathRTTCache == nil) {
+	if auth.PathRTTEnabled() && (!(c.cfg.ExperimentalPathAware || c.cfg.ExperimentalArrivalFeedback) || c.pathRTTCache == nil) {
 		return ErrStreamPathNegotiation
 	}
 	if !auth.PathRTTEnabled() && !auth.CoordinatedDrainEnabled() {
@@ -978,7 +999,7 @@ func (c *StreamEngine) AttachLegWithProtocolAuth(id LegID, conn StreamLeg, onClo
 // of AttachLegWithBandwidthPrior. Both the path identity and scheduler prior
 // are installed before the generation is published.
 func (c *StreamEngine) AttachLegWithPathAuthAndBandwidthPrior(id LegID, conn StreamLeg, onClose func(error), auth StreamPathAuth, mbps uint32) error {
-	if auth.PathRTTEnabled() && (!c.cfg.ExperimentalPathAware || c.pathRTTCache == nil) {
+	if auth.PathRTTEnabled() && (!(c.cfg.ExperimentalPathAware || c.cfg.ExperimentalArrivalFeedback) || c.pathRTTCache == nil) {
 		return ErrStreamPathNegotiation
 	}
 	if !auth.PathRTTEnabled() && !auth.CoordinatedDrainEnabled() {
@@ -1039,12 +1060,17 @@ func (c *StreamEngine) attachLeg(id LegID, conn StreamLeg, onClose func(error), 
 		var pathIdentity StreamPathIdentity
 		pathRTTEnabled := auth != nil && auth.PathRTTEnabled()
 		drainEnabled := auth != nil && auth.CoordinatedDrainEnabled()
+		if auth != nil && auth.ArrivalFeedbackEnabled() && !c.cfg.ExperimentalArrivalFeedback {
+			c.legsMu.Unlock()
+			c.lifecycleMu.Unlock()
+			return errArrivalMessage
+		}
 		if auth != nil && !pathRTTEnabled && !drainEnabled {
 			c.legsMu.Unlock()
 			c.lifecycleMu.Unlock()
 			return ErrStreamPathNegotiation
 		}
-		if pathRTTEnabled && (!c.cfg.ExperimentalPathAware || c.pathRTTCache == nil) {
+		if pathRTTEnabled && (!(c.cfg.ExperimentalPathAware || c.cfg.ExperimentalArrivalFeedback) || c.pathRTTCache == nil) {
 			c.legsMu.Unlock()
 			c.lifecycleMu.Unlock()
 			return ErrStreamPathNegotiation
@@ -1122,6 +1148,10 @@ func (c *StreamEngine) attachLeg(id LegID, conn StreamLeg, onClose func(error), 
 			done:           make(chan struct{}),
 			retired:        make(chan struct{}),
 		}
+		if auth != nil && auth.ArrivalFeedbackEnabled() {
+			leg.arrival = newStreamArrivalTracker(pathIdentity, *auth)
+			leg.workers.Add(1)
+		}
 		if priorMbps > 0 {
 			leg.priorMbps.Store(priorMbps)
 		} else if int(id8) < len(c.cfg.BandwidthMbps) && c.cfg.BandwidthMbps[id8] > 0 {
@@ -1134,6 +1164,7 @@ func (c *StreamEngine) attachLeg(id LegID, conn StreamLeg, onClose func(error), 
 			leg.workers.Add(1)
 		}
 		c.legs[id8] = leg
+		c.arrivalViews[id8].Store(leg)
 		startFeeder := c.assignedDecoupledEnabled() && c.pending[id8] == nil
 		if startFeeder {
 			depth := c.cfg.BenchmarkPendingFrames
@@ -1174,6 +1205,9 @@ func (c *StreamEngine) attachLeg(id LegID, conn StreamLeg, onClose func(error), 
 				defer leg.workers.Done()
 				c.pathRTTProbeLoop(leg)
 			}()
+		}
+		if leg.arrival != nil {
+			go func() { defer leg.workers.Done(); c.arrivalLoop(leg) }()
 		}
 		if c.telemetry != nil {
 			c.telemetry.markStartupAttached(id8, time.Now())
@@ -1411,6 +1445,7 @@ func (c *StreamEngine) Snapshot() StreamStats {
 // diagnostics use bounded O(1) lock reads alongside atomic protocol counters.
 func (c *StreamEngine) TelemetrySnapshot() StreamStats {
 	stats := StreamStats{
+		RxMaxGapAge:            time.Duration(c.rxMaxGapAgeNs.Load()),
 		FrontierRescueAttempts: c.frontierRescueAttempts.Load(),
 		RxPendingFrames:        int(c.rxPendingFrames.Load()),
 		RxPendingBytes:         c.rxPendingBytes.Load(),
@@ -1422,6 +1457,11 @@ func (c *StreamEngine) TelemetrySnapshot() StreamStats {
 		RxDeliveredBytes:       c.rxDeliveredBytes.Load(),
 		RxAckNext:              c.ackNext.Load(),
 		Telemetry:              c.telemetry.snapshot(),
+	}
+	if since := c.rxGapSinceUnixNs.Load(); since != 0 {
+		if age := time.Since(time.Unix(0, since)); age > 0 {
+			stats.RxGapAge = age
+		}
 	}
 	stats.Legs = make([]StreamLegStats, c.maxActiveLegs)
 	for id := range stats.Legs {
@@ -2272,8 +2312,27 @@ func (c *StreamEngine) pathRTTScorePenalty(leg *streamLeg) float64 {
 		return 0
 	}
 	legs := c.availableLegs()
-	if len(legs) < 2 {
+	var penalties [MaxStreamLegIDCount]float64
+	if !c.pathRTTScorePenalties(legs, penalties[:]) {
 		return 0
+	}
+	for _, active := range legs {
+		if active == leg {
+			return penalties[leg.id]
+		}
+	}
+	return 0
+}
+
+// pathRTTScorePenalties reads each active Carrier's cached feedback once per
+// scheduling decision. Callers must ignore all scores when it returns false.
+// The concrete leg pointers remain the identity keys across weightedMu.
+func (c *StreamEngine) pathRTTScorePenalties(legs []*streamLeg, penalties []float64) bool {
+	if !c.cfg.ExperimentalPathAware || c.pathRTTCache == nil {
+		return false
+	}
+	if len(legs) < 2 {
+		return false
 	}
 	if c.slowLegProtection() {
 		c.admission.mu.Lock()
@@ -2287,26 +2346,20 @@ func (c *StreamEngine) pathRTTScorePenalty(leg *streamLeg) float64 {
 		}
 		c.admission.mu.Unlock()
 		if restricted {
-			return 0
+			return false
 		}
 	}
-	var ownRTT time.Duration
 	for _, active := range legs {
 		if !active.pathRTTEnabled {
-			return 0
+			return false
 		}
 		feedback, ok := c.pathRTTCache.PathFeedback(active.pathIdentity)
 		if !ok || feedback.RTT <= 0 {
-			return 0
+			return false
 		}
-		if active == leg {
-			ownRTT = feedback.RTT
-		}
+		penalties[active.id] = float64(feedback.RTT.Nanoseconds()) / 8000
 	}
-	if ownRTT <= 0 {
-		return 0
-	}
-	return float64(ownRTT.Nanoseconds()) / 8000
+	return true
 }
 
 func (c *StreamEngine) chooseLeg(active bool, avoid int16) *streamLeg {
@@ -3173,6 +3226,8 @@ func (c *StreamEngine) legWriteLoop(leg *streamLeg) {
 		var err error
 		if control.typ == frameTypePathRTT {
 			err = writePathRTTFrame(leg.conn, control.data)
+		} else if control.typ == byte(StreamFrameArrival) {
+			err = writeStreamControlPayload(leg.conn, StreamFrameArrival, control.data)
 		} else if control.typ == frameTypeDrain {
 			err = writeStreamControlPayload(leg.conn, StreamFrameDrain, control.data)
 		} else {
@@ -3222,6 +3277,7 @@ func (c *StreamEngine) legWriteLoop(leg *streamLeg) {
 		if record == nil {
 			return true
 		}
+		c.telemetry.recordDataTXSequence(StreamDataTXSequenceEvent{Sequence: record.Sequence(), LegID: leg.id, Generation: leg.generation, Stage: "attempt_enter", PayloadBytes: len(record.Payload()), Rescue: attempt.rescue}, time.Time{})
 		if attempt.queuedNs != 0 && c.cfg.recoveryTraceHook != nil {
 			queuedAt := time.Unix(0, attempt.queuedNs)
 			c.traceRecoveryEvent(streamRecoveryTraceEvent{
@@ -3325,6 +3381,7 @@ func (c *StreamEngine) legWriteLoop(leg *streamLeg) {
 			}
 			return nil
 		})
+		c.telemetry.recordDataTXSequence(StreamDataTXSequenceEvent{Sequence: record.Sequence(), LegID: leg.id, Generation: leg.generation, Stage: "write_return", PayloadBytes: len(record.Payload()), WireBytes: wireBytes, Attempted: carrierWriteAttempted, Failed: writeErr != nil, Rescue: attempt.rescue}, writeStarted)
 		c.telemetry.finishDataCarrierWrite(leg.id, uint64(wireBytes), uint64(frameHeaderSize+len(record.Payload())), carrierWriteAttempted, writeErr)
 		if b0RescueWriteObserved {
 			reason := "carrier_write_complete"
@@ -3436,6 +3493,9 @@ func (c *StreamEngine) legWriteLoop(leg *streamLeg) {
 				return
 			}
 		case attempt := <-leg.send:
+			if attempt.record != nil {
+				c.telemetry.recordDataTXSequence(StreamDataTXSequenceEvent{Sequence: attempt.record.Sequence(), LegID: leg.id, Generation: leg.generation, Stage: "dequeue", PayloadBytes: len(attempt.record.Payload()), Rescue: attempt.rescue}, time.Time{})
+			}
 			if attempt.ordinary && c.cfg.loadProbe != nil {
 				c.cfg.loadProbe.dequeue(leg.id, len(attempt.record.Payload()))
 			}
@@ -3537,6 +3597,11 @@ func (c *StreamEngine) legReadLoop(leg *streamLeg) {
 				c.handleLegFailure(leg, err)
 				return
 			}
+		case byte(StreamFrameArrival):
+			if err := c.handleArrival(leg, frame.data); err != nil {
+				c.handleLegFailure(leg, err)
+				return
+			}
 		case frameTypeDrain:
 			if err := c.handleDrainControlFrame(leg, frame.data); err != nil {
 				c.handleLegFailure(leg, err)
@@ -3555,6 +3620,7 @@ func (c *StreamEngine) legReadLoop(leg *streamLeg) {
 }
 
 func (c *StreamEngine) handleLegFailure(leg *streamLeg, err error) {
+	c.arrivalViews[leg.id].CompareAndSwap(leg, nil)
 	if leg.pathRTTEnabled && c.pathRTTCache != nil {
 		c.pathRTTCache.invalidateLeg(leg.pathBinding)
 	}
@@ -4544,6 +4610,9 @@ func (c *StreamEngine) rxLoop() {
 				c.fail(err)
 				return
 			}
+			if disposition == StreamRXReady || disposition == StreamRXBuffered {
+				c.creditUniqueArrival(frame)
+			}
 			switch disposition {
 			case StreamRXDuplicate:
 				if c.telemetry != nil {
@@ -4613,6 +4682,9 @@ func (c *StreamEngine) rxLoop() {
 				c.rxDeliveredBytes.Add(uint64(len(rxFrame.Payload)))
 				c.putBuffer(rxFrame.Payload)
 				window.CommitReady(time.Now())
+				// Release delivered records before a later contiguous pipe write can block.
+				// ACK remains cumulative and never covers data not yet delivered to the app.
+				c.requestAck(window.Expected())
 				next, exists := window.PopContiguous()
 				c.syncRXStatsFromWindow(window)
 				if !exists {
@@ -4728,7 +4800,7 @@ func readWireFrame(conn StreamLeg, core *StreamEngine) (wireFrame, error) {
 		return wireFrame{}, err
 	}
 	frame := wireFrame{typ: byte(header.Type), seq: header.Value}
-	if header.Type == StreamFramePathRTT || header.Type == StreamFrameDrain {
+	if header.Type == StreamFramePathRTT || header.Type == StreamFrameDrain || header.Type == StreamFrameArrival {
 		frame.data = make([]byte, int(header.Length))
 		if _, err := io.ReadFull(conn, frame.data); err != nil {
 			return wireFrame{}, err

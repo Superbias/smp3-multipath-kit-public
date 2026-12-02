@@ -24,6 +24,7 @@ const (
 	StreamFrameClose    StreamFrameType = 4
 	StreamFramePathRTT  StreamFrameType = 5
 	StreamFrameDrain    StreamFrameType = 6
+	StreamFrameArrival  StreamFrameType = 7
 )
 
 // StreamFrameHeader is the wire-visible portion of one stream frame. DATA uses
@@ -53,6 +54,10 @@ func validateStreamFrameHeader(header StreamFrameHeader) error {
 		}
 	case StreamFramePathRTT:
 		if header.Value != 0 || header.Length != StreamRTTMessageSize {
+			return errInvalidControlFrameSize
+		}
+	case StreamFrameArrival:
+		if header.Value != 0 || header.Length != StreamArrivalMessageSize {
 			return errInvalidControlFrameSize
 		}
 	case StreamFrameDrain:

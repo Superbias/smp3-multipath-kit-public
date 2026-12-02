@@ -36,33 +36,38 @@ type SMP3UDPOption struct {
 // the existing udp.enabled option is set.
 type SMP3Option struct {
 	BasicOption
-	Name                string          `proxy:"name"`
-	Server              string          `proxy:"server"`
-	Port                int             `proxy:"port"`
-	Password            string          `proxy:"password,omitempty"`
-	Legs                []SMP3LegOption `proxy:"legs"`
-	MaxActiveLegs       int             `proxy:"max-active-legs,omitempty"`
-	Leg1Fallback        string          `proxy:"leg1-fallback,omitempty"`
-	SchedulerMode       string          `proxy:"scheduler-mode,omitempty"`
-	CapacityMode        string          `proxy:"capacity-mode,omitempty"`
-	ActivationMode      string          `proxy:"activation-mode,omitempty"`
-	HOLMode             string          `proxy:"hol-mode,omitempty"`
-	StartupPolicy       string          `proxy:"startup-policy,omitempty"`
-	StartupPreferredLeg uint8           `proxy:"startup-preferred-leg,omitempty"`
-	StartupGrace        string          `proxy:"startup-grace,omitempty"`
+	Name                           string          `proxy:"name"`
+	Server                         string          `proxy:"server"`
+	Port                           int             `proxy:"port"`
+	Password                       string          `proxy:"password,omitempty"`
+	Legs                           []SMP3LegOption `proxy:"legs"`
+	MaxActiveLegs                  int             `proxy:"max-active-legs,omitempty"`
+	Leg1Fallback                   string          `proxy:"leg1-fallback,omitempty"`
+	SchedulerMode                  string          `proxy:"scheduler-mode,omitempty"`
+	CapacityMode                   string          `proxy:"capacity-mode,omitempty"`
+	ActivationMode                 string          `proxy:"activation-mode,omitempty"`
+	HOLMode                        string          `proxy:"hol-mode,omitempty"`
+	PathAwareMode                  string          `proxy:"path-aware-mode,omitempty"`
+	BoundedRescueMode              string          `proxy:"bounded-rescue-mode,omitempty"`
+	BoundedRescueBudgetBasisPoints uint16          `proxy:"bounded-rescue-budget-basis-points,omitempty"`
+	BoundedRescueBurstBytes        uint64          `proxy:"bounded-rescue-burst-bytes,omitempty"`
+	StartupPolicy                  string          `proxy:"startup-policy,omitempty"`
+	StartupPreferredLeg            uint8           `proxy:"startup-preferred-leg,omitempty"`
+	StartupGrace                   string          `proxy:"startup-grace,omitempty"`
 
-	ActivationThresholdMbps uint64   `proxy:"activation-threshold-mbps,omitempty"`
-	ActivationWindow        string   `proxy:"activation-window,omitempty"`
-	ChunkSize               int      `proxy:"chunk-size,omitempty"`
-	QueueFrames             int      `proxy:"queue-frames,omitempty"`
-	BandwidthMbps           []uint32 `proxy:"bandwidth-mbps,omitempty"`
-	MaxReorderFrames        int      `proxy:"max-reorder-frames,omitempty"`
-	MaxInflightFrames       int      `proxy:"max-inflight-frames,omitempty"`
-	AckInterval             string   `proxy:"ack-interval,omitempty"`
-	RetransmitTimeout       string   `proxy:"retransmit-timeout,omitempty"`
-	RecoveryTimeout         string   `proxy:"recovery-timeout,omitempty"`
-	RedialInterval          string   `proxy:"redial-interval,omitempty"`
-	ExperimentalPathAware   bool     `proxy:"experimental-path-aware,omitempty"`
+	ActivationThresholdMbps     uint64   `proxy:"activation-threshold-mbps,omitempty"`
+	ActivationWindow            string   `proxy:"activation-window,omitempty"`
+	ChunkSize                   int      `proxy:"chunk-size,omitempty"`
+	QueueFrames                 int      `proxy:"queue-frames,omitempty"`
+	BandwidthMbps               []uint32 `proxy:"bandwidth-mbps,omitempty"`
+	MaxReorderFrames            int      `proxy:"max-reorder-frames,omitempty"`
+	MaxInflightFrames           int      `proxy:"max-inflight-frames,omitempty"`
+	AckInterval                 string   `proxy:"ack-interval,omitempty"`
+	RetransmitTimeout           string   `proxy:"retransmit-timeout,omitempty"`
+	RecoveryTimeout             string   `proxy:"recovery-timeout,omitempty"`
+	RedialInterval              string   `proxy:"redial-interval,omitempty"`
+	ExperimentalArrivalFeedback bool     `proxy:"experimental-arrival-feedback,omitempty"`
+	ExperimentalPathAware       bool     `proxy:"experimental-path-aware,omitempty"`
 	// AllowPathRTTV4Fallback is the master opt-in for V4 fallback.
 	AllowPathRTTV4Fallback bool `proxy:"allow-path-rtt-v4-fallback,omitempty"`
 	// Transport errors are ambiguous: they do not authenticate a peer's V6 refusal.
@@ -479,7 +484,7 @@ func (ss *smp3Session) dialCarrier(ctx context.Context, id uint8) (C.Conn, strin
 		if v6Accepted {
 			ss.markV6Accepted(id)
 		}
-		if handshakeErr != nil && ss.owner.option.ExperimentalPathAware && ss.owner.option.AllowPathRTTV4Fallback && ss.owner.option.AllowPathRTTV4FallbackOnTransportError && !ss.v6WasAccepted(id) && isMihomoStreamV6TransportFailure(handshakeErr) {
+		if handshakeErr != nil && !ss.owner.option.ExperimentalArrivalFeedback && ss.owner.option.ExperimentalPathAware && ss.owner.option.AllowPathRTTV4Fallback && ss.owner.option.AllowPathRTTV4FallbackOnTransportError && !ss.v6WasAccepted(id) && isMihomoStreamV6TransportFailure(handshakeErr) {
 			log.Warnln("[SMP3] V6 handshake transport failed for leg %d on %s; retrying V4 on a fresh carrier (peer rejection was not authenticated): %v", id, name, handshakeErr)
 			_ = conn.Close()
 			conn, dialErr = child.DialContext(ctx, endpoint)
@@ -502,6 +507,9 @@ func (ss *smp3Session) dialCarrier(ctx context.Context, id uint8) (C.Conn, strin
 }
 
 func (ss *smp3Session) negotiateStreamCarrier(conn C.Conn, id uint8) (*smp3core.StreamPathAuth, bool, error) {
+	if ss.owner.option.ExperimentalArrivalFeedback {
+		return ss.negotiateArrivalCarrier(conn, id)
+	}
 	pathAware := ss.owner.option.ExperimentalPathAware
 	var handshakeStarted time.Time
 	if pathAware {
@@ -616,15 +624,19 @@ func writeSMP3Hello(conn net.Conn, sessionID smp3core.SessionID, legID smp3core.
 }
 
 func writeSMP3HelloVersion(conn net.Conn, sessionID smp3core.SessionID, legID smp3core.LegID, destination string, password string, pathAware bool) (smp3core.Hello, error) {
-	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return smp3core.Hello{}, err
-	}
 	version := smp3core.Version4
 	var capabilities uint32
 	if pathAware {
 		version = smp3core.Version6
 		capabilities = smp3core.StreamCapabilityPathRTT
+	}
+	return writeSMP3HelloCapabilities(conn, sessionID, legID, destination, password, version, capabilities, pathAware)
+}
+
+func writeSMP3HelloCapabilities(conn net.Conn, sessionID smp3core.SessionID, legID smp3core.LegID, destination, password string, version smp3core.Version, capabilities uint32, classifyTransport bool) (smp3core.Hello, error) {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return smp3core.Hello{}, err
 	}
 	hello := smp3core.Hello{
 		Version:      version,
@@ -643,7 +655,7 @@ func writeSMP3HelloVersion(conn net.Conn, sessionID smp3core.SessionID, legID sm
 	buffers := net.Buffers{header, dest, mac}
 	_, err = buffers.WriteTo(conn)
 	if err != nil {
-		if pathAware {
+		if classifyTransport {
 			return smp3core.Hello{}, mihomoStreamV6TransportError{err: err}
 		}
 		return smp3core.Hello{}, err
@@ -690,19 +702,23 @@ func makeStreamConfig(option SMP3Option) (smp3core.StreamConfig, error) {
 	if err != nil {
 		return smp3core.StreamConfig{}, err
 	}
-	mode := smp3core.StreamSchedulerAdaptive
-	switch option.SchedulerMode {
-	case "", "adaptive":
+	mode := smp3core.StreamSchedulerAggregation
+	switch strings.ToLower(strings.TrimSpace(option.SchedulerMode)) {
+	case "", "aggregation":
+	case "adaptive":
+		mode = smp3core.StreamSchedulerAdaptive
 	case "static":
 		mode = smp3core.StreamSchedulerStatic
-	case "aggregation":
-		mode = smp3core.StreamSchedulerAggregation
 	default:
 		return smp3core.StreamConfig{}, fmt.Errorf("smp3: scheduler-mode must be adaptive, static, or aggregation")
 	}
 	capacityMode := smp3core.StreamCapacityFixed
 	switch strings.ToLower(strings.TrimSpace(option.CapacityMode)) {
-	case "", "fixed":
+	case "":
+		if mode == smp3core.StreamSchedulerAggregation {
+			capacityMode = smp3core.StreamCapacityDynamic
+		}
+	case "fixed":
 	case "dynamic":
 		if mode != smp3core.StreamSchedulerAggregation {
 			return smp3core.StreamConfig{}, fmt.Errorf("smp3: capacity-mode dynamic requires scheduler-mode aggregation")
@@ -713,7 +729,11 @@ func makeStreamConfig(option SMP3Option) (smp3core.StreamConfig, error) {
 	}
 	activationMode := smp3core.StreamActivationLegacy
 	switch strings.ToLower(strings.TrimSpace(option.ActivationMode)) {
-	case "", "legacy":
+	case "":
+		if mode == smp3core.StreamSchedulerAggregation {
+			activationMode = smp3core.StreamActivationDynamic
+		}
+	case "legacy":
 	case "dynamic":
 		if mode != smp3core.StreamSchedulerAggregation {
 			return smp3core.StreamConfig{}, fmt.Errorf("smp3: activation-mode dynamic requires scheduler-mode aggregation")
@@ -724,7 +744,11 @@ func makeStreamConfig(option SMP3Option) (smp3core.StreamConfig, error) {
 	}
 	holMode := smp3core.StreamHOLLegacy
 	switch strings.ToLower(strings.TrimSpace(option.HOLMode)) {
-	case "", "legacy", "disabled":
+	case "":
+		if mode == smp3core.StreamSchedulerAggregation {
+			holMode = smp3core.StreamHOLCompletion
+		}
+	case "legacy", "disabled":
 	case "completion":
 		if mode != smp3core.StreamSchedulerAggregation {
 			return smp3core.StreamConfig{}, fmt.Errorf("smp3: hol-mode completion requires scheduler-mode aggregation")
@@ -733,31 +757,72 @@ func makeStreamConfig(option SMP3Option) (smp3core.StreamConfig, error) {
 	default:
 		return smp3core.StreamConfig{}, fmt.Errorf("smp3: hol-mode must be legacy, disabled, or completion")
 	}
+	pathAware := true
+	switch strings.ToLower(strings.TrimSpace(option.PathAwareMode)) {
+	case "", "enabled":
+	case "disabled":
+		pathAware = false
+	default:
+		return smp3core.StreamConfig{}, fmt.Errorf("smp3: path-aware-mode must be enabled or disabled")
+	}
+	if option.ExperimentalPathAware {
+		if strings.EqualFold(strings.TrimSpace(option.PathAwareMode), "disabled") {
+			return smp3core.StreamConfig{}, fmt.Errorf("smp3: experimental-path-aware conflicts with path-aware-mode disabled")
+		}
+		pathAware = true
+	}
+	boundedRescueMode := strings.ToLower(strings.TrimSpace(option.BoundedRescueMode))
+	if boundedRescueMode == "" {
+		boundedRescueMode = "bounded"
+	}
+	if boundedRescueMode != "bounded" && boundedRescueMode != "disabled" {
+		return smp3core.StreamConfig{}, fmt.Errorf("smp3: bounded-rescue-mode must be bounded or disabled")
+	}
+	boundedRescueBPS := option.BoundedRescueBudgetBasisPoints
+	if boundedRescueBPS == 0 {
+		boundedRescueBPS = 300
+	}
+	var boundedRescue *smp3core.StreamBoundedRescueConfig
+	if boundedRescueMode == "bounded" {
+		boundedRescue = &smp3core.StreamBoundedRescueConfig{
+			Enabled: true, BudgetBasisPoints: boundedRescueBPS,
+			BurstBytes: option.BoundedRescueBurstBytes,
+		}
+		chunkSize := option.ChunkSize
+		if chunkSize <= 0 {
+			chunkSize = 64 * 1024
+		}
+		if err := smp3core.ValidateStreamBoundedRescueConfig(*boundedRescue, uint64(chunkSize), maxActiveLegs); err != nil {
+			return smp3core.StreamConfig{}, fmt.Errorf("smp3: invalid bounded rescue configuration: %w", err)
+		}
+	}
 	threshold := option.ActivationThresholdMbps
 	if threshold == 0 {
 		threshold = 80
 	}
 	return smp3core.StreamConfig{
-		SchedulerMode:         mode,
-		CapacityMode:          capacityMode,
-		ActivationMode:        activationMode,
-		HOLMode:               holMode,
-		ChunkSize:             option.ChunkSize,
-		QueueFrames:           option.QueueFrames,
-		ThresholdBytesPS:      threshold * 1000 * 1000 / 8,
-		ActivationWindow:      activationWindow,
-		BandwidthMbps:         append([]uint32(nil), option.BandwidthMbps...),
-		MaxActiveLegs:         maxActiveLegs,
-		MaxReorderFrames:      option.MaxReorderFrames,
-		MaxInflightFrames:     option.MaxInflightFrames,
-		AckInterval:           ackInterval,
-		RetransmitTimeout:     retransmitTimeout,
-		RecoveryTimeout:       recoveryTimeout,
-		ExperimentalPathAware: option.ExperimentalPathAware,
-		PathRole:              smp3core.StreamPathRoleClient,
-		StartupPolicy:         startupPolicy,
-		StartupPreferredLeg:   smp3core.LegID(option.StartupPreferredLeg),
-		StartupGrace:          startupGrace,
+		SchedulerMode:               mode,
+		CapacityMode:                capacityMode,
+		ActivationMode:              activationMode,
+		HOLMode:                     holMode,
+		BoundedRescue:               boundedRescue,
+		ChunkSize:                   option.ChunkSize,
+		QueueFrames:                 option.QueueFrames,
+		ThresholdBytesPS:            threshold * 1000 * 1000 / 8,
+		ActivationWindow:            activationWindow,
+		BandwidthMbps:               append([]uint32(nil), option.BandwidthMbps...),
+		MaxActiveLegs:               maxActiveLegs,
+		MaxReorderFrames:            option.MaxReorderFrames,
+		MaxInflightFrames:           option.MaxInflightFrames,
+		AckInterval:                 ackInterval,
+		RetransmitTimeout:           retransmitTimeout,
+		RecoveryTimeout:             recoveryTimeout,
+		ExperimentalPathAware:       pathAware,
+		ExperimentalArrivalFeedback: option.ExperimentalArrivalFeedback,
+		PathRole:                    smp3core.StreamPathRoleClient,
+		StartupPolicy:               startupPolicy,
+		StartupPreferredLeg:         smp3core.LegID(option.StartupPreferredLeg),
+		StartupGrace:                startupGrace,
 	}, nil
 }
 
